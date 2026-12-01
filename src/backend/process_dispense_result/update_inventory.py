@@ -1,13 +1,61 @@
+import hmac
 import json
 import os
 import urllib.request
 import urllib.error
 import urllib.parse
 from datetime import datetime, timezone
+import smtplib
+from email.message import EmailMessage
 
+#who will recieve updates about empty cup/pod dispenser
+RECIPIENTS = ["info@ds3.club", "vmoorkoth@ucsd.edu"]
+
+#function to send email to emails about empty cup/pod
+def send_refill_email(cups_remaining, pods_remaining):
+    needs = []
+    if cups_remaining == 0:
+        needs.append("cups")
+    if pods_remaining == 0:
+        needs.append("pods")
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Please refill: {' and '.join(needs)}"
+    msg["From"] = os.environ["SMTP_USER"]
+    msg["To"] = ", ".join(RECIPIENTS)
+    msg.set_content(f"We're out of {' and '.join(needs)}. Please refill when you can.")
+
+    #bounded timeout so a slow mail server can't hold the Lambda open
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as server:
+        server.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+        #set who is sending the email
+        server.send_message(msg)
+
+#supabase credentials and machine id
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_SECRET_KEY")
 MACHINE_ID = os.environ.get("MACHINE_ID", "coffeevend_01")
+
+#[AUTH] device credentials. each key may only report results for one machine and its own component(s);
+#the test key only works for the isolated test machine. key values are never printed.
+TEST_MACHINE_ID = os.environ.get("TEST_MACHINE_ID", "coffeevend_test")
+DEVICE_KEYS = [
+    ("cup", os.environ.get("DEVICE_KEY_CUP"), MACHINE_ID, ("cup",)),
+    ("pod", os.environ.get("DEVICE_KEY_POD"), MACHINE_ID, ("pod",)),
+    ("test", os.environ.get("DEVICE_KEY_TEST"), TEST_MACHINE_ID, ("cup", "pod")),
+]
+#while false, a missing or wrong key is only logged (staged rollout); set to true to reject
+ENFORCE_DEVICE_KEYS = os.environ.get("COFFEEVEND_ENFORCE_DEVICE_KEYS", "false").strip().lower() == "true"
+
+
+#[AUTH] returns (label, machine_id, components) for the key in the x-coffeevend-key header, or None
+def find_device_key(event):
+    headers = {str(k).lower(): v for k, v in (event.get("headers") or {}).items()}
+    given = headers.get("x-coffeevend-key") or ""
+    for label, key, machine, components in DEVICE_KEYS:
+        if key and given and hmac.compare_digest(given.encode(), key.encode()):
+            return label, machine, components
+    return None
 
 #functions for response and requesting from supabase
 def response(status, body):
@@ -18,6 +66,7 @@ def response(status, body):
     }
 
 
+#function to request data from supabase
 def supabase_request(path, method="GET", data=None):
     req = urllib.request.Request(
         f"{SUPABASE_URL}/rest/v1/{path}",
@@ -81,6 +130,7 @@ def lambda_handler(event, context):
                 {"error": "error_type must be null when status is success"}
             )
 
+        #checking that error is valid
         if status == "failed" and reported_error not in (
             "dispense_failed",
             "sensor_failure",
@@ -91,6 +141,13 @@ def lambda_handler(event, context):
                 400,
                 {"error": "invalid error_type for failed dispense"}
             )
+
+        #reject unknown keys before reading anything from supabase
+        device_key = find_device_key(event)
+        if device_key is None:
+            print("AUTH dispense-result: missing or invalid device key")
+            if ENFORCE_DEVICE_KEYS:
+                return response(401, {"recorded": False, "error": "unauthorized"})
 
         #getting DispenseEvents table and all necessary columns
         events = supabase_request(
@@ -115,6 +172,16 @@ def lambda_handler(event, context):
         #getting purchase and machine id; making sure machine_id is whatever's in the supabase or the env variable 
         purchase_id = row["purchase_id"]
         machine_id = row.get("machine_id") or MACHINE_ID
+
+        #making sure the key must belong to this job's machine and to the component being reported
+        if device_key is not None:
+            key_label, key_machine, key_components = device_key
+            if key_machine != machine_id or component not in key_components:
+                print(f"AUTH dispense-result: {key_label} key not allowed for {component} on this machine")
+                if ENFORCE_DEVICE_KEYS:
+                    return response(403, {"recorded": False, "error": "unauthorized"})
+            else:
+                print(f"AUTH dispense-result: ok ({key_label})")
 
         component_job_column = f"{component}_job_status"
 
@@ -147,10 +214,7 @@ def lambda_handler(event, context):
 
         now = datetime.now(timezone.utc).isoformat()
 
-        # -----------------------------------
-        # 5. Finalize THIS component
-        # -----------------------------------
-
+        #updating all related fields for component (pod/cup) and printing the update that occured; updating it in supabase
         component_final_job_status = (
             "Completed" if status == "success" else "Failed"
         )
@@ -167,16 +231,27 @@ def lambda_handler(event, context):
 
         print("COMPONENT UPDATE:", update)
 
-        supabase_request(
-            f"DispenseEvents?id=eq.{job_id}",
+        #only records the result if this component is still dispensing and the job is still active,
+        #so a duplicate or late submission can't overwrite a final result or decrement inventory again
+        recorded_rows = supabase_request(
+            f"DispenseEvents?id=eq.{job_id}"
+            f"&{component_job_column}=eq.Dispensing"
+            f"&dispense_status=in.(Authorized,Dispensing)",
             method="PATCH",
             data=update,
         )
 
-        # -----------------------------------
-        # 6. Update inventory if physical dispense succeeded
-        # -----------------------------------
+        if not recorded_rows:
+            return response(
+                200,
+                {
+                    "recorded": False,
+                    "dispense_status": row.get("dispense_status"),
+                },
+            )
 
+        #if the dispense worked, updates supabase inventory
+        #if supabase doesn't correctly update the inventory, it'll return false and susbsequently return an error
         if status == "success":
             encoded_machine_id = urllib.parse.quote(machine_id, safe="")
 
@@ -197,6 +272,7 @@ def lambda_handler(event, context):
                     {"error": f"unknown machine_id {machine_id}"}
                 )
 
+            #prints current component count and then updates it in supabase
             current_count = inventory_rows[0][inventory_column]
 
             print(
@@ -216,10 +292,7 @@ def lambda_handler(event, context):
                 },
             )
 
-        # -----------------------------------
-        # 7. Re-read event after component update
-        # -----------------------------------
-
+        #reads the updated supabase to later check if both the cup and pods are done dispensing
         updated_events = supabase_request(
             f"DispenseEvents"
             f"?id=eq.{job_id}"
@@ -237,10 +310,7 @@ def lambda_handler(event, context):
 
         print("AFTER COMPONENT RESULT:", updated)
 
-        # -----------------------------------
-        # 8. If one component is still working, overall remains Dispensing
-        # -----------------------------------
-
+        #if one component is still unfinished, it'll return that the the dispense_status is still Dispensing
         cup_finished = cup_job_status in ("Completed", "Failed")
         pod_finished = pod_job_status in ("Completed", "Failed")
 
@@ -253,10 +323,7 @@ def lambda_handler(event, context):
                 },
             )
 
-        # -----------------------------------
-        # 9. Both components have reported
-        # -----------------------------------
-
+        #checks if both components successfully dispensed, both failed; from there it sets the overall_status and error type depending on if both failed or if only one succeeded
         both_ok = (
             cup_job_status == "Completed"
             and pod_job_status == "Completed"
@@ -281,12 +348,11 @@ def lambda_handler(event, context):
             overall_status = "Failed"
             error_type = "partial_dispense"
 
-        # -----------------------------------
-        # 10. Finalize overall DispenseEvents row
-        # -----------------------------------
-
-        supabase_request(
-            f"DispenseEvents?id=eq.{job_id}",
+        #finalizes DispenseEvents row and sets the dispense_status to the status in the code above; also sets error type and completed_at/updated_at columns
+        #[FIX] only finalizes a job that is still active. if the cup and pod results arrive together, only the
+        #request that actually finalizes the job marks the purchase and sends the email
+        finalized_rows = supabase_request(
+            f"DispenseEvents?id=eq.{job_id}&dispense_status=in.(Authorized,Dispensing)",
             method="PATCH",
             data={
                 "dispense_status": overall_status,
@@ -296,18 +362,45 @@ def lambda_handler(event, context):
             },
         )
 
-        # -----------------------------------
-        # 11. Mark purchase Delivered only if BOTH succeeded
-        # -----------------------------------
+        if not finalized_rows:
+            return response(
+                200,
+                {
+                    "recorded": True,
+                    "dispense_status": overall_status,
+                },
+            )
 
+        #if both statuses are a success, marks the status as delivered and then sends response of the overall status
+        #this now runs before the refill email, only changes a purchase that is still Ordered, and checks that it worked
         if both_ok:
-            supabase_request(
-                f"Purchases?id=eq.{purchase_id}",
+            delivered_rows = supabase_request(
+                f"Purchases?id=eq.{purchase_id}&status=eq.Ordered",
                 method="PATCH",
                 data={
                     "status": "Delivered"
                 },
             )
+            if not delivered_rows:
+                print(f"RECONCILE: purchase {purchase_id} was not Ordered, so it was not marked Delivered")
+
+        #checks that if there are no more cups or pods left, it sends the refill email
+        #reads the real counts first (cups_remaining/pods_remaining were never defined), skips the test
+        #machine, and keeps any email problem from changing the result above
+        try:
+            encoded_machine_id = urllib.parse.quote(machine_id, safe="")
+            inventory_rows = supabase_request(
+                f"CoffeeInventory"
+                f"?machine_id=eq.{encoded_machine_id}"
+                f"&select=cups_remaining,pods_remaining"
+            )
+            if inventory_rows and machine_id != TEST_MACHINE_ID:
+                cups_remaining = inventory_rows[0]["cups_remaining"]
+                pods_remaining = inventory_rows[0]["pods_remaining"]
+                if cups_remaining == 0 or pods_remaining == 0:
+                    send_refill_email(cups_remaining, pods_remaining)
+        except Exception as e:
+            print(f"Refill email not sent: {type(e).__name__}")
 
         return response(
             200,
@@ -317,6 +410,7 @@ def lambda_handler(event, context):
             },
         )
 
+    #error handling
     except json.JSONDecodeError:
         return response(400, {"error": "invalid JSON body"})
 
